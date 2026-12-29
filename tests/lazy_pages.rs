@@ -1,7 +1,7 @@
 use nix::errno::Errno;
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::sys::signal::{kill, Signal};
-use nix::sys::wait::waitpid;
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::io::{AsRawFd, OwnedFd};
@@ -163,7 +163,7 @@ fn lazy_pages_test(criu_bin_path: &str) {
             .map_err(|e| format!("Criu::new failed: {:#?}", e))?;
         criu.set_images_dir_fd(images_dir_fd);
         criu.set_lazy_pages(true);
-        // Restore as a sibling so the task outlives the short-lived CRIU swrk for the post-restore liveness check.
+        // Restore as a sibling so that the restored task is our child, see restored_child().
         criu.set_rst_sibling(true);
         criu.restore().map_err(|e| format!("{:#?}", e))
     })();
@@ -178,27 +178,41 @@ fn lazy_pages_test(criu_bin_path: &str) {
         panic!("criu restore failed: {:#?}", e);
     }
 
-    // Check liveness while the lazy-pages daemon is still serving page faults;
-    // once the daemon exits, the restored task will follow it.
-    if let Err(err) = kill(Pid::from_raw(pid), None) {
-        let _ = lazy_daemon.kill();
-        let _ = lazy_daemon.wait();
-        let _ = dump_handle.join();
-        panic!("restored process is not running: kill(pid={pid}, 0) failed: {err}");
-    }
-
+    // The daemon exits once it has transferred all pages, and dump() returns
+    // once the page-server is done.
     let _ = lazy_daemon.wait();
     let dump_result = dump_handle.join();
+
+    let restored_pid = restored_child();
+    let status = waitpid(restored_pid, Some(WaitPidFlag::WNOHANG));
+    let _ = kill(restored_pid, Signal::SIGKILL);
+    let _ = waitpid(restored_pid, None);
 
     if let Ok(Err(e)) = dump_result {
         panic!("criu dump (lazy-pages page-server) failed: {}", e);
     }
-
-    let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
-    let _ = waitpid(Pid::from_raw(pid), None);
+    assert_eq!(
+        status,
+        Ok(WaitStatus::StillAlive),
+        "restored process {} is not running",
+        restored_pid
+    );
 
     println!("Cleaning up");
     let _ = std::fs::remove_dir_all(IMAGES_DIR);
+}
+
+/// Return the PID of the restored task, which must be the only child of this thread.
+///
+/// The PID that was dumped cannot be used. test/piggie runs in its own PID
+/// namespace, so the restored task gets a new PID in ours, and the old one
+/// belongs to the dumped task, which stays frozen until the page-server is done.
+fn restored_child() -> Pid {
+    let children = std::fs::read_to_string("/proc/thread-self/children").unwrap();
+    match children.split_whitespace().collect::<Vec<_>>()[..] {
+        [pid] => Pid::from_raw(pid.parse().unwrap()),
+        _ => panic!("expected one child, the restored task, got: {:?}", children),
+    }
 }
 
 fn wait_for_ready(fd: BorrowedFd<'_>, timeout: Duration) -> bool {
