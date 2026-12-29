@@ -99,6 +99,7 @@ pub struct Criu {
     freeze_cgroup: Option<String>,
     cgroups_mode: Option<CgMode>,
     cgroup_props: Option<String>,
+    cg_roots: Vec<(Option<String>, String)>,
     notify_scripts: Option<bool>,
     notify_cb: Option<NotifyCallback>,
     tcp_skip_in_flight: Option<bool>,
@@ -142,6 +143,7 @@ impl Criu {
             freeze_cgroup: None,
             cgroups_mode: None,
             cgroup_props: None,
+            cg_roots: Vec::new(),
             notify_scripts: None,
             notify_cb: None,
             tcp_skip_in_flight: None,
@@ -510,6 +512,18 @@ impl Criu {
         self.cgroup_props = Some(props);
     }
 
+    /// Restore into the cgroup `path` instead of the one recorded in the image. The path is
+    /// relative to the root of the cgroup hierarchy.
+    ///
+    /// `ctrl` selects the cgroup v1 controller, or the cgroup v2 hierarchy if it is an empty
+    /// string. `None` applies to all hierarchies that have no root of their own. This is the
+    /// same as `criu_add_cg_root()` in libcriu.
+    ///
+    /// CRIU ignores this if it does not manage cgroups (`CgMode::IGNORE`).
+    pub fn add_cg_root(&mut self, ctrl: Option<String>, path: String) {
+        self.cg_roots.push((ctrl, path));
+    }
+
     pub fn set_notify_scripts(&mut self, notify_scripts: bool) {
         self.notify_scripts = Some(notify_scripts);
     }
@@ -668,6 +682,18 @@ impl Criu {
             criu_opts.set_cgroup_props(cgroup_props.clone());
         }
 
+        if !self.cg_roots.is_empty() {
+            criu_opts.cg_root = std::mem::take(&mut self.cg_roots)
+                .into_iter()
+                .map(|(ctrl, path)| {
+                    let mut m = rpc::Cgroup_root::new();
+                    m.ctrl = ctrl;
+                    m.set_path(path);
+                    m
+                })
+                .collect();
+        }
+
         if let Some(notify_scripts) = self.notify_scripts {
             criu_opts.set_notify_scripts(notify_scripts);
         }
@@ -733,6 +759,7 @@ impl Criu {
         self.freeze_cgroup = None;
         self.cgroups_mode = None;
         self.cgroup_props = None;
+        self.cg_roots = Vec::new();
         self.notify_scripts = None;
         self.notify_cb = None;
         self.tcp_skip_in_flight = None;
@@ -915,6 +942,31 @@ mod tests {
         let mut opts = rpc::Criu_opts::default();
         criu.fill_criu_opts(&mut opts);
         assert!(!opts.has_parent_img());
+    }
+
+    #[test]
+    fn add_cg_root_fills_criu_opts() {
+        let mut criu = Criu::new().unwrap();
+        criu.add_cg_root(Some(String::new()), "/unified".to_string());
+        criu.add_cg_root(None, "/all".to_string());
+
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert_eq!(opts.cg_root.len(), 2);
+        // An empty controller is not the same as none.
+        assert_eq!(opts.cg_root[0].ctrl.as_deref(), Some(""));
+        assert_eq!(opts.cg_root[0].path(), "/unified");
+        assert_eq!(opts.cg_root[1].ctrl, None);
+        assert_eq!(opts.cg_root[1].path(), "/all");
+    }
+
+    #[test]
+    fn cg_root_default_not_set() {
+        let mut criu = Criu::new().unwrap();
+
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert!(opts.cg_root.is_empty());
     }
 
     #[test]
