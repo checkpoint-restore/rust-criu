@@ -83,6 +83,8 @@ pub struct Criu {
     /// Inherit FDs for restore: (fd, key). Only effective with swrk (binary) mode. The fd must be opened
     /// without CLOEXEC (e.g. crun's `O_RDONLY`) so the child (criu swrk) inherits it; we use that fd number in the RPC.
     inherit_fds: Vec<(RawFd, String)>,
+    /// Existing namespaces to join on restore: (ns, ns_file, extra_opt).
+    join_ns: Vec<(String, String, Option<String>)>,
     orphan_pts_master: Option<bool>,
     /// PTY master fd received via SCM_RIGHTS on "orphan-pts-master" notify.
     /// Retrieve with take_orphan_pts_master_fd() after restore().
@@ -128,6 +130,7 @@ impl Criu {
             external_mounts: Vec::new(),
             externals: Vec::new(),
             inherit_fds: Vec::new(),
+            join_ns: Vec::new(),
             orphan_pts_master: None,
             orphan_pts_master_fd: None,
             root: None,
@@ -449,6 +452,26 @@ impl Criu {
         Ok(())
     }
 
+    /// Restore the process tree inside an existing namespace (--join-ns).
+    ///
+    /// `ns` is the type of the namespace: `ipc`, `net`, `time`, `user` or `uts`. `ns_file` is the
+    /// absolute path of the namespace file, for example `/proc/1234/ns/uts`, or the PID of a process
+    /// in the namespace. `extra_opt` is only used for `user`, to specify the UID and GID as
+    /// `UID,GID`. This is the same as `criu_join_ns_add()` in libcriu.
+    ///
+    /// Prefer the path over the PID: CRIU only accepts numbers up to 65535 here, and treats a
+    /// larger PID as a path. The UID and GID have the same limit.
+    ///
+    /// If the dumped processes had their own IPC or UTS namespace, CRIU restores its content, such
+    /// as the hostname, into the joined namespace. This also affects the processes that are already
+    /// in it.
+    ///
+    /// CRIU cannot join a PID namespace this way. Use [`Criu::add_external`] on dump and
+    /// [`Criu::add_inherit_fd`] on restore instead.
+    pub fn add_join_ns(&mut self, ns: String, ns_file: String, extra_opt: Option<String>) {
+        self.join_ns.push((ns, ns_file, extra_opt));
+    }
+
     /// If set to true, CRIU sends the "orphan-pts-master" notify during restore when the process
     /// has a controlling TTY; the PTY master fd is stored internally and retrievable via
     /// `take_orphan_pts_master_fd()` after `restore()` returns.
@@ -607,6 +630,23 @@ impl Criu {
                 .collect();
         }
 
+        // Keep the entries until clear(). Otherwise, calling restore() again after an error would
+        // restore into new namespaces.
+        if !self.join_ns.is_empty() {
+            criu_opts.join_ns = self
+                .join_ns
+                .iter()
+                .cloned()
+                .map(|(ns, ns_file, extra_opt)| {
+                    let mut m = rpc::Join_namespace::new();
+                    m.set_ns(ns);
+                    m.set_ns_file(ns_file);
+                    m.extra_opt = extra_opt;
+                    m
+                })
+                .collect();
+        }
+
         if let Some(orphan_pts_master) = self.orphan_pts_master {
             criu_opts.set_orphan_pts_master(orphan_pts_master);
         }
@@ -720,6 +760,7 @@ impl Criu {
         self.external_mounts = Vec::new();
         self.externals = Vec::new();
         self.inherit_fds = Vec::new();
+        self.join_ns = Vec::new();
         self.orphan_pts_master = None;
         self.root = None;
         self.leave_running = None;
@@ -839,6 +880,53 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[test]
+    fn add_join_ns_fills_criu_opts() {
+        let mut criu = Criu::new().unwrap();
+        criu.add_join_ns("uts".to_string(), "/proc/1/ns/uts".to_string(), None);
+        criu.add_join_ns(
+            "user".to_string(),
+            "1234".to_string(),
+            Some("1000,1000".to_string()),
+        );
+
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert_eq!(opts.join_ns.len(), 2);
+        assert_eq!(opts.join_ns[0].ns(), "uts");
+        assert_eq!(opts.join_ns[0].ns_file(), "/proc/1/ns/uts");
+        assert_eq!(opts.join_ns[0].extra_opt, None);
+        assert_eq!(opts.join_ns[1].ns(), "user");
+        assert_eq!(opts.join_ns[1].ns_file(), "1234");
+        assert_eq!(opts.join_ns[1].extra_opt(), "1000,1000");
+    }
+
+    #[test]
+    fn join_ns_is_kept_until_clear() {
+        let mut criu = Criu::new().unwrap();
+        criu.add_join_ns("uts".to_string(), "/proc/1/ns/uts".to_string(), None);
+        criu.fill_criu_opts(&mut rpc::Criu_opts::default());
+
+        // A second request after a failed one still has it.
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert_eq!(opts.join_ns.len(), 1);
+
+        criu.clear();
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert!(opts.join_ns.is_empty());
+    }
+
+    #[test]
+    fn join_ns_default_not_set() {
+        let mut criu = Criu::new().unwrap();
+
+        let mut opts = rpc::Criu_opts::default();
+        criu.fill_criu_opts(&mut opts);
+        assert!(opts.join_ns.is_empty());
     }
 
     #[test]
